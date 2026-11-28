@@ -1,24 +1,18 @@
-name: Build Ocean Quest ExternalCamera APK (depth grid)
+name: quest-depth-build
 
 on:
   workflow_dispatch:
 
-# --------------------------------------------------------------
-#  Environment variables – keep them exactly as before
-# --------------------------------------------------------------
 env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
-# --------------------------------------------------------------
-#  Job definition
-# --------------------------------------------------------------
 jobs:
   build-quest-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       # --------------------------------------------------------
-      #  1️⃣  Checkout the repo (including your patched files)
+      #  1️⃣  Checkout repository
       # --------------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,7 +29,7 @@ jobs:
           pip install -r build/python/requirements.txt
 
       # --------------------------------------------------------
-      #  3️⃣  Set up Android SDK / NDK (pre‑installed on the runner)
+      #  3️⃣  Set up Android SDK / NDK
       # --------------------------------------------------------
       - name: Set up Android SDK and NDK
         run: |
@@ -53,16 +47,16 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> $GITHUB_ENV
 
       # --------------------------------------------------------
-      #  4️⃣  Patch curl (only needed if you really need a TLS‑free build)
+      #  4️⃣  Patch curl (TLS-off build)
       # --------------------------------------------------------
-      - name: Patch curl to build without TLS (not needed for camera app)
+      - name: Patch curl to build without TLS
         run: |
           F=build/python/dependencies.yaml
           sed -i -E 's/^(\s*CURL_ENABLE_SSL:\s*)ON/\1OFF/' $F
           sed -i -E 's/^(\s*CURL_USE_MBEDTLS:\s*)ON/\1OFF/' $F
 
       # --------------------------------------------------------
-      #  5️⃣  Remove Platform‑SDK dependency from ExternalCamera
+      #  5️⃣  Remove Platform SDK dependency from ExternalCamera
       # --------------------------------------------------------
       - name: Remove Platform SDK dependency from ExternalCamera
         run: |
@@ -70,18 +64,18 @@ jobs:
           import re, pathlib
           p = pathlib.Path("impl/application/ocean/demo/media/externalcamera/CMakeLists.txt")
           s = p.read_text()
-          # Remove the whole `if NOT …` block and the stray line
           s = re.sub(r'\n\s*if \(NOT TARGET ocean_platform_meta_quest_platformsdk\).*?endif\(\)\n', '\n', s, count=1, flags=re.S)
           s = re.sub(r'\n[ \t]*ocean_platform_meta_quest_platformsdk(?=\n)', '', s)
           p.write_text(s)
           EOF
 
       # --------------------------------------------------------
-      #  6️⃣  Enable Oculus passthrough background in ExternalCamera
+      #  6️⃣  Enable Oculus passthrough background
       # --------------------------------------------------------
       - name: Enable passthrough background in ExternalCamera
         run: |
           python3 - <<'EOF'
+          import pathlib
           base = "impl/application/ocean/demo/media/externalcamera/quest/"
 
           # ---- AndroidManifest.xml ----
@@ -98,7 +92,7 @@ jobs:
           )
           pathlib.Path(m).write_text(txt)
 
-          # ---- C++ – add passthrough start logic ----
+          # ---- C++ ----
           cpp = base + "ExternalCameraApplication.cpp"
           txt = pathlib.Path(cpp).read_text()
           anchor = "VRNativeApplicationAdvanced::onPreRender(xrPredictedDisplayTime, predictedDisplayTime);\n"
@@ -126,19 +120,15 @@ jobs:
           EOF
 
       # --------------------------------------------------------
-      #  7️⃣  **Add depth grid overlay**  (the only part that needed fixing)
+      #  7️⃣  Add depth grid overlay
       # --------------------------------------------------------
       - name: Add depth grid overlay
         run: |
-          # Copy the two source files that implement the depth grid
           cp DepthGrid.h DepthGrid.cpp impl/application/ocean/demo/media/externalcamera/quest/
-
-          # Run the Python patch you already wrote (it injects the needed
-          # #includes and creates the depth‑swapchain handling)
           python3 patch_depth_grid.py
 
       # --------------------------------------------------------
-      #  8️⃣  Build third‑party Ocean libraries (arm64‑v8a)
+      #  8️⃣  Build third‑party libraries
       # --------------------------------------------------------
       - name: Build third‑party libraries
         run: |
@@ -146,7 +136,7 @@ jobs:
           exit ${PIPESTATUS[0]}
 
       # --------------------------------------------------------
-      #  9️⃣  Build the ExternalCamera APK (debug)
+      #  9️⃣  Build ExternalCamera APK
       # --------------------------------------------------------
       - name: Build ExternalCamera APK
         env:
@@ -162,15 +152,19 @@ jobs:
           exit ${PIPESTATUS[0]}
 
       # --------------------------------------------------------
-      #  🔟  Show build errors on failure (optional)
+      #  🔟  Show build errors on failure
       # --------------------------------------------------------
       - name: Show build errors on failure
         if: failure()
         run: |
-          grep -nE "error:|undefined reference|fatal error|What went wrong|anchor not found" gradle.log | cut -c1-300 | head -40 || true
+          if [ -f gradle.log ]; then
+            grep -nE "error:|undefined reference|fatal error|What went wrong|anchor not found" gradle.log | cut -c1-300 | head -40 || true
+          else
+            echo "gradle.log not found - build failed before Gradle ran."
+          fi
 
       # --------------------------------------------------------
-      #  1️⃣1️⃣  Add OpenXR loader to APK, align and re‑sign
+      #  1️⃣1️⃣  Add OpenXR loader, align and re‑sign
       # --------------------------------------------------------
       - name: Add OpenXR loader to APK, align and re‑sign
         run: |
@@ -182,35 +176,20 @@ jobs:
           rm -rf "$WORK"; mkdir -p "$WORK/x" "$WORK/add/lib/arm64-v8a"
           cp "$APK" "$WORK/app.apk"
 
-          # -----------------------------------------------------------------
-          #  Check whether the APK already contains libopenxr_loader.so.
-          #  If it does, we only need to align & sign.
-          # -----------------------------------------------------------------
           if unzip -l "$WORK/app.apk" | grep -q "libopenxr_loader.so"; then
             echo "APK already contains libopenxr_loader.so"
             cp "$WORK/app.apk" "$WORK/aligned_input.apk"
           else
-            # -----------------------------------------------------------------
-            #  Download the pre‑built OpenXR loader AAR and extract the .so
-            # -----------------------------------------------------------------
             curl -fL -o loader.aar "https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.54/openxr_loader_for_android-1.1.54.aar"
             mkdir -p aar && unzip -q loader.aar -d aar
             SO=$(find aar -path '*arm64-v8a*' -name libopenxr_loader.so | head -1)
             echo "Found loader: $SO"
             cp "$SO" "$WORK/add/lib/arm64-v8a/libopenxr_loader.so"
-
-            # -----------------------------------------------------------------
-            #  Re‑create the APK without the META‑INF signatures (required for
-            #  zip‑align) and then re‑inject the loader.
-            # -----------------------------------------------------------------
             zip -d "$WORK/app.apk" 'META-INF/*' || true
             (cd "$WORK/add" && zip -0 -r "../app.apk" lib/arm64-v8a/libopenxr_loader.so)
             cp "$WORK/app.apk" "$WORK/aligned_input.apk"
           fi
 
-          # -----------------------------------------------------------------
-          #  Align the APK (zipalign) and sign it with the debug keystore.
-          # -----------------------------------------------------------------
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/zipalign" -p -f 4 "$WORK/aligned_input.apk" "$WORK/aligned.apk"
 
@@ -231,7 +210,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/ExternalCamera-fixed.apk" "$GITHUB_WORKSPACE/fixed/"
 
       # --------------------------------------------------------
-      #  1️⃣2️⃣  Upload the fixed APK
+      #  1️⃣2️⃣  Upload fixed APK
       # --------------------------------------------------------
       - name: Upload fixed APK
         uses: actions/upload-artifact@v4
@@ -240,7 +219,7 @@ jobs:
           path: fixed/ExternalCamera-fixed.apk
 
       # --------------------------------------------------------
-      #  1️⃣3️⃣  Upload build logs (always)
+      #  1️⃣3️⃣  Upload logs (always)
       # --------------------------------------------------------
       - name: Upload logs
         if: always()
