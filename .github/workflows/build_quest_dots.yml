@@ -1,4 +1,4 @@
-name: Build Ocean Quest ExternalCamera APK (dot grid)
+name: Build Ocean Quest ExternalCamera APK (dot grid, auto-retry)
 
 on:
   workflow_dispatch:
@@ -21,6 +21,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('build/gradle/**/*.gradle', 'build/gradle/**/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
 
       - name: Install build tools
         run: |
@@ -118,8 +126,25 @@ jobs:
           APP_DIR=$(find build/gradle -type d -path '*externalcamera/quest' | head -1)
           cd "$APP_DIR"
           chmod +x gradlew
-          ./gradlew assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/gradle.log"
-          exit ${PIPESTATUS[0]}
+          set +e
+          status=1
+          for attempt in 1 2 3 4; do
+            echo "=== Gradle attempt $attempt ===" | tee -a "$GITHUB_WORKSPACE/gradle.log"
+            ./gradlew assembleDebug > "$GITHUB_WORKSPACE/attempt.log" 2>&1
+            status=$?
+            cat "$GITHUB_WORKSPACE/attempt.log" >> "$GITHUB_WORKSPACE/gradle.log"
+            tail -n 40 "$GITHUB_WORKSPACE/attempt.log"
+            if [ "$status" -eq 0 ]; then
+              break
+            fi
+            # only retry when the download server said "Too Many Requests", real build errors stop right away
+            if ! grep -q "status code 429" "$GITHUB_WORKSPACE/attempt.log"; then
+              break
+            fi
+            echo "Download server rate limit (429), waiting before the next attempt"
+            sleep $((attempt * 90))
+          done
+          exit $status
 
       - name: Show build errors on failure
         if: failure()
