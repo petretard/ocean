@@ -1,210 +1,94 @@
-"""
-Patches the ExternalCamera demo so that it lays a world-fixed grid of dots over the real surfaces, built from the Quest depth sensor.
-Run from the repository root, AFTER the passthrough patch step. DepthGrid.h/.cpp must already be in the quest folder.
-"""
-import os
-import sys
+#!/usr/bin/env python3
+# Applies the depth dot cloud to ExternalCameraApplication, same style as the
+# other patch_*.py scripts this workflow already runs. Run from the repo root,
+# after DepthDots.h/.cpp have been copied into the quest app directory.
+
+import re
 
 base = "impl/application/ocean/demo/media/externalcamera/quest/"
 
+# --- AndroidManifest.xml: depth sensing needs USE_SCENE, already added by the
+# passthrough step in the workflow, but add it defensively in case this patch
+# ever runs standalone/out of order. ---
+p = base + "AndroidManifest.xml"
+s = open(p).read()
+permission_line = '<uses-permission android:name="com.oculus.permission.USE_SCENE" />'
+if permission_line not in s:
+    anchor = '<uses-feature android:name="android.hardware.vr.headtracking" android:required="false" />'
+    assert anchor in s, "manifest anchor not found"
+    s = s.replace(anchor, anchor + '\n\t' + permission_line, 1)
+    open(p, "w").write(s)
 
-def patch(path, edits):
-    s = open(path).read()
-    for name, anchor, replacement in edits:
-        if s.count(anchor) != 1:
-            print("anchor not found (or not unique): " + name + " in " + path)
-            sys.exit(1)
-        s = s.replace(anchor, replacement, 1)
-    open(path, "w").write(s)
+# --- ExternalCameraApplication.h ---
+p = base + "ExternalCameraApplication.h"
+s = open(p).read()
 
+include_anchor = '#include "ocean/rendering/Transform.h"\n'
+assert include_anchor in s, "header include anchor not found"
+s = s.replace(include_anchor, include_anchor + '\n#include "DepthDots.h"\n', 1)
 
-for needed in ("DepthDots.h", "DepthDots.cpp"):
-    if not os.path.exists(base + needed):
-        print("anchor not found: missing " + base + needed)
-        sys.exit(1)
+extension_decl_anchor = "XrSpace baseSpace() const override;\n"
+assert extension_decl_anchor in s, "baseSpace() declaration not found"
+extension_decl = (
+    "\n\t\t/**\n"
+    "\t\t * Returns the names of the necessary OpenXR extensions the application needs.\n"
+    "\t\t * @see VRNativeApplication::necessaryOpenXRExtensionNames().\n"
+    "\t\t */\n"
+    "\t\tStringSet necessaryOpenXRExtensionNames() const override;\n"
+)
+s = s.replace(extension_decl_anchor, extension_decl_anchor + extension_decl, 1)
 
-# ---------------------------------------------------------------- header
+member_anchor = "bool anchorCameraInWorld_ = true;\n"
+assert member_anchor in s, "member anchor not found"
+s = s.replace(member_anchor, member_anchor + "\n\t\t/// Dense depth dot cloud sensing the room via the on-device depth sensor.\n\t\tDepthDotsState depthDotsState_;\n", 1)
 
-patch(base + "ExternalCameraApplication.h", [
-    (
-        "header include",
-        '#include "ocean/rendering/Transform.h"\n',
-        '#include "ocean/rendering/Transform.h"\n'
-        '\n'
-        '#include "application/ocean/demo/media/externalcamera/quest/DepthDots.h"\n',
-    ),
-    (
-        "header declarations",
-        "\t\tvoid onButtonReleased(const Ocean::Platform::Meta::Quest::OpenXR::TrackedController::ButtonType buttons, const Ocean::Timestamp& timestamp) override;\n",
-        "\t\tvoid onButtonReleased(const Ocean::Platform::Meta::Quest::OpenXR::TrackedController::ButtonType buttons, const Ocean::Timestamp& timestamp) override;\n"
-        "\n"
-        "\t\t/**\n"
-        "\t\t * Returns the OpenXR extensions necessary for this application (adds the environment depth extension).\n"
-        "\t\t */\n"
-        "\t\tStringSet necessaryOpenXRExtensionNames() const override;\n"
-        "\n"
-        "\t\t/**\n"
-        "\t\t * Event function called when the OpenXR session is stopping (releases the depth provider).\n"
-        "\t\t */\n"
-        "\t\tvoid onOpenXRSessionStopping() override;\n"
-        "\n"
-        "\t\t/**\n"
-        "\t\t * Updates the world-fixed depth grid, called every frame.\n"
-        "\t\t */\n"
-        "\t\tvoid updateDepthGrid(const XrTime& xrPredictedDisplayTime, const Ocean::Timestamp& predictedDisplayTime);\n",
-    ),
-    (
-        "header members",
-        "\t\tOcean::Timestamp disabledCustomExposureDurationTimestamp_;\n",
-        "\t\tOcean::Timestamp disabledCustomExposureDurationTimestamp_;\n"
-        "\n"
-        "\t\t/// The depth provider and grid dot generator.\n"
-        "\t\tDepthGrid depthGrid_;\n"
-        "\n"
-        "\t\t/// True, once the scene (depth) permission has been granted.\n"
-        "\t\tbool depthPermissionGranted_ = false;\n"
-        "\n"
-        "\t\t/// True, once the depth provider has been initialized (or tried to).\n"
-        "\t\tbool depthInitializeAttempted_ = false;\n"
-        "\n"
-        "\t\t/// The world-fixed dot grid on the real surfaces.\n"
-        "\t\tOcean::Rendering::TransformRef renderingTransformGrid_;\n"
-        "\n"
-        "\t\t/// The positions of the grid dots, updated every frame.\n"
-        "\t\tOcean::Rendering::VertexSetRef renderingVertexSetGrid_;\n",
-    ),
-])
+open(p, "w").write(s)
 
-# ---------------------------------------------------------------- source
+# --- ExternalCameraApplication.cpp ---
+p = base + "ExternalCameraApplication.cpp"
+s = open(p).read()
 
-mesh_block = """	scene->addChild(renderingTransform_);
+# necessaryOpenXRExtensionNames() - add before the onFramebufferInitialized definition
+init_anchor = "void ExternalCameraApplication::onFramebufferInitialized()\n{\n"
+assert init_anchor in s, "onFramebufferInitialized anchor not found"
+extension_impl = (
+    "ExternalCameraApplication::StringSet ExternalCameraApplication::necessaryOpenXRExtensionNames() const\n"
+    "{\n"
+    "\tStringSet extensionNames = VRNativeApplicationAdvanced::necessaryOpenXRExtensionNames();\n"
+    "\textensionNames.emplace(\"XR_META_environment_depth\");\n"
+    "\treturn extensionNames;\n"
+    "}\n\n"
+)
+s = s.replace(init_anchor, extension_impl + init_anchor, 1)
 
-	// the world-fixed depth grid: dots lying on the real surfaces, updated every frame from the depth sensor
-	{
-		// all dots start parked far below; the first two span a large volume so that the object is never culled because of a tiny initial bounding box
-		Vectors3 gridVertices(size_t(DepthGrid::dotSlotCount_), Vector3(0, -500, 0));
-		gridVertices[0] = Vector3(-10, -10, -10);
-		gridVertices[1] = Vector3(10, 10, 10);
+# Init the depth dot cloud once the scene/renderingTransform_ exist
+fb_init_anchor = "renderingTransform_->addChild(std::move(textTransform));\n}\n"
+occurrences = s.count(fb_init_anchor)
+assert occurrences == 1, f"expected exactly one match for onFramebufferInitialized closing anchor, found {occurrences}"
+depth_init_call = (
+    "renderingTransform_->addChild(std::move(textTransform));\n\n"
+    "\t// depth dot cloud (XR_META_environment_depth); inert if unsupported/permission denied\n"
+    "\tif (!DepthDots_Init(depthDotsState_, *engine_, renderingTransform_, xrInstance_, xrSession_))\n"
+    "\t{\n"
+    "\t\tLog::warning() << \"Depth dot cloud unavailable on this build/headset - continuing without it\";\n"
+    "\t}\n"
+    "}\n"
+)
+s = s.replace(fb_init_anchor, depth_init_call, 1)
 
-		renderingTransformGrid_ = Rendering::Utilities::createPoints(*engine_, gridVertices, RGBAColor(1.0f, 1.0f, 1.0f), Scalar(4), RGBAColors(), nullptr, nullptr, nullptr, &renderingVertexSetGrid_);
+# Shutdown before the scene is cleared
+releasing_anchor = "void ExternalCameraApplication::onFramebufferReleasing()\n{\n"
+assert releasing_anchor in s, "onFramebufferReleasing anchor not found"
+s = s.replace(releasing_anchor, releasing_anchor + "\tDepthDots_Shutdown(depthDotsState_);\n\n", 1)
 
-		if (renderingTransformGrid_)
-		{
-			scene->addChild(renderingTransformGrid_);
-		}
-		else
-		{
-			Log::error() << "Failed to create the depth grid dots";
-		}
-	}
-"""
+# Update once per frame, right after the base onPreRender call
+preRender_anchor = "VRNativeApplicationAdvanced::onPreRender(xrPredictedDisplayTime, predictedDisplayTime);\n"
+assert preRender_anchor in s, "onPreRender anchor not found"
+s = s.replace(
+    preRender_anchor,
+    preRender_anchor + "\n\tDepthDots_Update(depthDotsState_, xrSession_, baseSpace(), xrPredictedDisplayTime);\n",
+    1,
+)
 
-glue = """
-	updateDepthGrid(xrPredictedDisplayTime, predictedDisplayTime);
-}
-
-void ExternalCameraApplication::onButtonPressed("""
-
-appended = """
-
-ExternalCameraApplication::StringSet ExternalCameraApplication::necessaryOpenXRExtensionNames() const
-{
-	StringSet extensionNames = VRNativeApplicationAdvanced::necessaryOpenXRExtensionNames();
-
-	extensionNames.emplace(XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME);
-
-	return extensionNames;
-}
-
-void ExternalCameraApplication::onOpenXRSessionStopping()
-{
-	depthGrid_.release();
-	depthInitializeAttempted_ = false;
-
-	VRNativeApplicationAdvanced::onOpenXRSessionStopping();
-}
-
-void ExternalCameraApplication::updateDepthGrid(const XrTime& xrPredictedDisplayTime, const Timestamp& /*predictedDisplayTime*/)
-{
-	if (!depthPermissionGranted_ || !engine_ || !renderingVertexSetGrid_)
-	{
-		return;
-	}
-
-	if (!depthInitializeAttempted_)
-	{
-		depthInitializeAttempted_ = true;
-
-		if (!depthGrid_.initialize(XrInstance(xrInstance_), XrSession(xrSession_)))
-		{
-			Log::error() << "Failed to initialize the depth grid";
-		}
-	}
-
-	if (!depthGrid_.isRunning())
-	{
-		return;
-	}
-
-	if (!depthGrid_.update(engine_, baseSpace(), xrPredictedDisplayTime))
-	{
-		return;
-	}
-
-	Vectors3 gridVertices;
-
-	if (depthGrid_.createDotVertices(gridVertices, 0.2f))
-	{
-		renderingVertexSetGrid_->setVertices(gridVertices);
-	}
-
-	// once every few seconds: the depth parameters, helps to check the distances
-	static unsigned int depthLogCounter = 0u;
-
-	if (++depthLogCounter % 300u == 0u)
-	{
-		Log::info() << depthGrid_.debugInfo();
-	}
-}
-"""
-
-cpp = base + "ExternalCameraApplication.cpp"
-
-patch(cpp, [
-    (
-        "permission",
-        "\tVRNativeApplicationAdvanced::onAndroidPermissionGranted(permission);\n",
-        "\tVRNativeApplicationAdvanced::onAndroidPermissionGranted(permission);\n"
-        "\n"
-        '\tif (permission == "com.oculus.permission.USE_SCENE")\n'
-        "\t{\n"
-        '\t\tLog::info() << "Scene (depth) permission granted";\n'
-        "\n"
-        "\t\tdepthPermissionGranted_ = true;\n"
-        "\t}\n",
-    ),
-    (
-        "permission request",
-        '\t\tLog::info() << "Camera permission granted";\n',
-        '\t\tLog::info() << "Camera permission granted";\n'
-        "\n"
-        "\t\t// the depth sensor needs the scene permission, we ask for it after the camera permission\n"
-        '\t\trequestAndroidPermission("com.oculus.permission.USE_SCENE");\n',
-    ),
-    ("grid mesh", "\tscene->addChild(renderingTransform_);\n", mesh_block),
-    (
-        "release",
-        "\trenderingTextProperties_.release();\n",
-        "\trenderingTextProperties_.release();\n"
-        "\n"
-        "\trenderingTransformGrid_.release();\n"
-        "\trenderingVertexSetGrid_.release();\n",
-    ),
-    ("onPreRender end", "}\n\nvoid ExternalCameraApplication::onButtonPressed(", glue),
-])
-
-s = open(cpp).read()
-s = s.rstrip("\n") + "\n" + appended
-open(cpp, "w").write(s)
-
-print("depth grid patch applied")
+open(p, "w").write(s)
+print("Depth dot cloud patch applied")
