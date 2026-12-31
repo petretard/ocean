@@ -1,8 +1,26 @@
 // DepthDots.cpp
+//
+// Design notes: Ocean's own Texture objects can't adopt an externally-created
+// GL texture handle, and there's no safe post-scene-render hook without
+// reimplementing VRNativeApplication::render(). So the depth texture is read
+// back to the CPU each frame with a tiny, self-contained GL blit pass (no
+// timing dependency on anything else in the app), and the actual visible
+// dots are built with Rendering::Utilities::createPoints() - the same
+// helper this app already uses for createBox()/createText(). That makes
+// stereo rendering, draw ordering, and compositing with passthrough all
+// "just work" the normal way, with no custom overlay shader needed.
+//
+// Simplification made on purpose: the two eyes' raw depth values are
+// averaged per grid cell into one steadier reading, positioned using the
+// left eye's FOV/pose as the reference direction - the ~63mm eye separation
+// is negligible against the 0.3-4m range this is tuned for.
+
 #include "DepthDots.h"
 
 #include "ocean/rendering/Utilities.h"
 #include "ocean/platform/openxr/Utilities.h"
+
+#include <openxr/openxr_platform.h> // XrSwapchainImageOpenGLESKHR
 
 #include <android/log.h>
 #include <cmath>
@@ -11,19 +29,19 @@
 #define DD_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, DD_TAG, __VA_ARGS__)
 #define DD_LOGI(...) __android_log_print(ANDROID_LOG_INFO,  DD_TAG, __VA_ARGS__)
 
-using namespace Ocean;
-using namespace Ocean::Rendering;
-
 namespace {
 
-PFN_xrCreateEnvironmentDepthProviderMETA pfnCreateProvider = nullptr;
-PFN_xrDestroyEnvironmentDepthProviderMETA pfnDestroyProvider = nullptr;
-PFN_xrStartEnvironmentDepthProviderMETA pfnStartProvider = nullptr;
-PFN_xrStopEnvironmentDepthProviderMETA pfnStopProvider = nullptr;
-PFN_xrCreateEnvironmentDepthSwapchainMETA pfnCreateSwapchain = nullptr;
-PFN_xrDestroyEnvironmentDepthSwapchainMETA pfnDestroySwapchain = nullptr;
-PFN_xrEnumerateEnvironmentDepthSwapchainImagesMETA pfnEnumerateImages = nullptr;
-PFN_xrAcquireEnvironmentDepthImageMETA pfnAcquireImage = nullptr;
+// PFN variable names deliberately match what the DD_RESOLVE macro below
+// writes to (pfn##name where name is e.g. CreateEnvironmentDepthProviderMETA) -
+// keep these two things in sync if you ever rename one.
+PFN_xrCreateEnvironmentDepthProviderMETA pfnCreateEnvironmentDepthProviderMETA = nullptr;
+PFN_xrDestroyEnvironmentDepthProviderMETA pfnDestroyEnvironmentDepthProviderMETA = nullptr;
+PFN_xrStartEnvironmentDepthProviderMETA pfnStartEnvironmentDepthProviderMETA = nullptr;
+PFN_xrStopEnvironmentDepthProviderMETA pfnStopEnvironmentDepthProviderMETA = nullptr;
+PFN_xrCreateEnvironmentDepthSwapchainMETA pfnCreateEnvironmentDepthSwapchainMETA = nullptr;
+PFN_xrDestroyEnvironmentDepthSwapchainMETA pfnDestroyEnvironmentDepthSwapchainMETA = nullptr;
+PFN_xrEnumerateEnvironmentDepthSwapchainImagesMETA pfnEnumerateEnvironmentDepthSwapchainImagesMETA = nullptr;
+PFN_xrAcquireEnvironmentDepthImageMETA pfnAcquireEnvironmentDepthImageMETA = nullptr;
 
 bool resolveExtensionFunctions(XrInstance instance) {
 #define DD_RESOLVE(name) \
@@ -47,8 +65,9 @@ bool resolveExtensionFunctions(XrInstance instance) {
 // grid cell, averages them, and writes the result as a plain color so it
 // can be safely glReadPixels'd back (GLES restricts reading
 // GL_DEPTH_COMPONENT textures directly, but sampling one as an ordinary
-// texture - not as a framebuffer depth attachment - is completely normal
+// texture - not as a framebuffer depth attachment - is completely normal,
 // and this is exactly that: a regular texture-sampling fragment shader).
+// The swapchain's format is GL_DEPTH_COMPONENT16 per the spec.
 const char* kBlitVertexShader = R"GLSL(#version 320 es
 // Full-grid triangle covering the output viewport, no vertex buffer needed.
 void main() {
@@ -89,16 +108,15 @@ GLuint compileShader(GLenum type, const char* source) {
 
 } // namespace
 
-bool DepthDots_Init(DepthDotsState& state, Engine& engine,
-                    const TransformRef& parent,
+bool DepthDots_Init(DepthDotsState& state, Ocean::Rendering::Engine& engine,
+                    const Ocean::Rendering::TransformRef& parent,
                     XrInstance xrInstance, XrSession xrSession) {
     if (!resolveExtensionFunctions(xrInstance)) {
         state.available = false;
         return false;
     }
 
-    XrEnvironmentDepthProviderCreateInfoMETA providerInfo{};
-    providerInfo.type = XR_TYPE_ENVIRONMENT_DEPTH_PROVIDER_CREATE_INFO_META;
+    XrEnvironmentDepthProviderCreateInfoMETA providerInfo{XR_TYPE_ENVIRONMENT_DEPTH_PROVIDER_CREATE_INFO_META};
     if (XR_FAILED(pfnCreateEnvironmentDepthProviderMETA(xrSession, &providerInfo, &state.provider))) {
         DD_LOGE("xrCreateEnvironmentDepthProviderMETA failed - check com.oculus.permission.USE_SCENE was granted");
         return false;
@@ -111,8 +129,7 @@ bool DepthDots_Init(DepthDotsState& state, Engine& engine,
     }
     state.started = true;
 
-    XrEnvironmentDepthSwapchainCreateInfoMETA swapchainInfo{};
-    swapchainInfo.type = XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META;
+    XrEnvironmentDepthSwapchainCreateInfoMETA swapchainInfo{XR_TYPE_ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META};
     if (XR_FAILED(pfnCreateEnvironmentDepthSwapchainMETA(state.provider, &swapchainInfo, &state.swapchain))) {
         DD_LOGE("xrCreateEnvironmentDepthSwapchainMETA failed");
         DepthDots_Shutdown(state);
@@ -131,7 +148,11 @@ bool DepthDots_Init(DepthDotsState& state, Engine& engine,
     pfnEnumerateEnvironmentDepthSwapchainImagesMETA(
         state.swapchain, imageCount, &imageCount,
         reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
-    state.depthTextureArray = images[0].image;
+
+    state.depthTextureImages.resize(imageCount);
+    for (uint32_t i = 0; i < imageCount; ++i) {
+        state.depthTextureImages[i] = images[i].image;
+    }
 
     // Blit pass setup
     GLuint vs = compileShader(GL_VERTEX_SHADER, kBlitVertexShader);
@@ -175,11 +196,11 @@ bool DepthDots_Init(DepthDotsState& state, Engine& engine,
     state.readbackBuffer.resize(size_t(OCEAN_DEPTH_GRID_W) * OCEAN_DEPTH_GRID_H);
 
     // Ocean scene object - same helper this app already uses for createBox()/createText().
-    PointsRef pointsRef;
-    VertexSetRef vertexSetRef;
-    TransformRef transformRef = Utilities::createPoints(
-        engine, Vectors3(), RGBAColor(1.0f, 1.0f, 1.0f, 1.0f), Scalar(state.pointSizePx),
-        RGBAColors(), nullptr, nullptr, &pointsRef, &vertexSetRef);
+    Ocean::Rendering::PointsRef pointsRef;
+    Ocean::Rendering::VertexSetRef vertexSetRef;
+    Ocean::Rendering::TransformRef transformRef = Ocean::Rendering::Utilities::createPoints(
+        engine, Ocean::Vectors3(), Ocean::RGBAColor(1.0f, 1.0f, 1.0f, 1.0f), Ocean::Scalar(state.pointSizePx),
+        Ocean::RGBAColors(), nullptr, nullptr, &pointsRef, &vertexSetRef);
 
     if (!transformRef || !pointsRef || !vertexSetRef) {
         DD_LOGE("Rendering::Utilities::createPoints failed");
@@ -193,30 +214,33 @@ bool DepthDots_Init(DepthDotsState& state, Engine& engine,
     state.vertexSet = std::move(vertexSetRef);
 
     state.available = true;
-    DD_LOGI("DepthDots initialized: depth texture array id=%u", state.depthTextureArray);
+    DD_LOGI("DepthDots initialized: %u swapchain image(s)", imageCount);
     return true;
 }
 
 void DepthDots_Update(DepthDotsState& state, XrSession /*xrSession*/, XrSpace baseSpace, XrTime displayTime) {
     if (!state.available) return;
 
-    XrEnvironmentDepthImageAcquireInfoMETA acquireInfo{};
-    acquireInfo.type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_ACQUIRE_INFO_META;
+    XrEnvironmentDepthImageAcquireInfoMETA acquireInfo{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_ACQUIRE_INFO_META};
     acquireInfo.space = baseSpace; // same reference space the rest of the app's world content uses
     acquireInfo.displayTime = displayTime;
 
-    XrEnvironmentDepthImageViewMETA views[2]{};
-    views[0].type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
-    views[1].type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
+    XrEnvironmentDepthImageMETA depthImage{XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_META};
+    // depthImage.views[0]/[1] are a fixed 2-element array the runtime fills
+    // in directly (left eye, right eye) - there's no separate count/pointer
+    // to set up beforehand.
+    depthImage.views[0].type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
+    depthImage.views[1].type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_VIEW_META;
 
-    XrEnvironmentDepthImageMETA depthImage{};
-    depthImage.type = XR_TYPE_ENVIRONMENT_DEPTH_IMAGE_META;
-    depthImage.viewCount = 2;
-    depthImage.views = views;
-
-    if (XR_FAILED(pfnAcquireEnvironmentDepthImageMETA(state.provider, &acquireInfo, &depthImage))) {
+    const XrResult result = pfnAcquireEnvironmentDepthImageMETA(state.provider, &acquireInfo, &depthImage);
+    if (XR_FAILED(result) || result == XR_ENVIRONMENT_DEPTH_NOT_AVAILABLE_META) {
         return; // no fresh depth frame this tick - leave the existing points as-is
     }
+    if (depthImage.swapchainIndex >= state.depthTextureImages.size()) {
+        return; // shouldn't happen, but don't index out of bounds if it does
+    }
+    const GLuint depthTextureArray = state.depthTextureImages[depthImage.swapchainIndex];
+
     state.lastNearZ = depthImage.nearZ;
     state.lastFarZ = depthImage.farZ;
 
@@ -230,7 +254,7 @@ void DepthDots_Update(DepthDotsState& state, XrSession /*xrSession*/, XrSpace ba
     glViewport(0, 0, OCEAN_DEPTH_GRID_W, OCEAN_DEPTH_GRID_H);
     glUseProgram(state.blitProgram);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, state.depthTextureArray);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, depthTextureArray);
     glUniform1i(glGetUniformLocation(state.blitProgram, "uDepthTex"), 0);
     glUniform2f(glGetUniformLocation(state.blitProgram, "uGridSize"),
                 float(OCEAN_DEPTH_GRID_W), float(OCEAN_DEPTH_GRID_H));
@@ -248,13 +272,13 @@ void DepthDots_Update(DepthDotsState& state, XrSession /*xrSession*/, XrSpace ba
 
     // CPU: decode raw depth -> meters -> 3D position (view-local to the left
     // eye's pose) + color, skipping anything with no valid reading.
-    const float tanL = tanf(views[0].fov.angleLeft);
-    const float tanR = tanf(views[0].fov.angleRight);
-    const float tanU = tanf(views[0].fov.angleUp);
-    const float tanD = tanf(views[0].fov.angleDown);
+    const float tanL = tanf(depthImage.views[0].fov.angleLeft);
+    const float tanR = tanf(depthImage.views[0].fov.angleRight);
+    const float tanU = tanf(depthImage.views[0].fov.angleUp);
+    const float tanD = tanf(depthImage.views[0].fov.angleDown);
 
-    Vectors3 positions;
-    RGBAColors colors;
+    Ocean::Vectors3 positions;
+    Ocean::RGBAColors colors;
     positions.reserve(state.readbackBuffer.size());
     colors.reserve(state.readbackBuffer.size());
 
@@ -271,7 +295,7 @@ void DepthDots_Update(DepthDotsState& state, XrSession /*xrSession*/, XrSpace ba
             const float ndcX = tanL + (tanR - tanL) * u;
             const float ndcY = tanD + (tanU - tanD) * v; // image row 0 = top
 
-            positions.emplace_back(Scalar(ndcX * depthMeters), Scalar(ndcY * depthMeters), Scalar(-depthMeters));
+            positions.emplace_back(Ocean::Scalar(ndcX * depthMeters), Ocean::Scalar(ndcY * depthMeters), Ocean::Scalar(-depthMeters));
 
             const float t = std::fmax(0.0f, std::fmin(1.0f,
                 (depthMeters - state.closeMeters) / std::fmax(0.001f, state.farMeters - state.closeMeters)));
@@ -294,13 +318,13 @@ void DepthDots_Update(DepthDotsState& state, XrSession /*xrSession*/, XrSpace ba
     state.vertexSet->setVertices(positions);
     state.vertexSet->setColors(colors);
     state.points->setIndices((unsigned int)(positions.size()));
-    state.points->setPointSize(Scalar(state.pointSizePx));
+    state.points->setPointSize(Ocean::Scalar(state.pointSizePx));
 
     // Head-lock: position the whole point cloud at the depth sensor's own
     // pose for this frame, in the same base/world space the rest of the
     // app's content uses - no separate head-tracking query needed.
     state.transform->setTransformation(
-        Platform::OpenXR::Utilities::toHomogenousMatrix4<Scalar>(views[0].pose));
+        Ocean::Platform::OpenXR::Utilities::toHomogenousMatrix4<Ocean::Scalar>(depthImage.views[0].pose));
 }
 
 void DepthDots_Shutdown(DepthDotsState& state) {
@@ -325,5 +349,6 @@ void DepthDots_Shutdown(DepthDotsState& state) {
         pfnDestroyEnvironmentDepthProviderMETA(state.provider);
         state.provider = XR_NULL_HANDLE;
     }
+    state.depthTextureImages.clear();
     state.available = false;
 }

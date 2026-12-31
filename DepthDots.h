@@ -3,27 +3,9 @@
 // Dense depth dot cloud from the official XR_META_environment_depth API,
 // red (close) <-> blue (far), shown as a head-locked point cloud sitting
 // correctly among the rest of the scene so passthrough stays fully visible
-// around and behind it - this is not a full-screen overlay, it's real 3D
-// points positioned at the depth sensor's own readings.
+// around and behind it.
 //
-// Design (why it's built this way, after an earlier raw-GLES attempt hit a
-// dead end): Ocean's own Texture objects can't adopt an externally-created
-// GL texture handle, and the only post-scene render hook available wasn't
-// safe to use without reimplementing VRNativeApplication::render() outright.
-// So instead: a tiny one-shot GL blit pass reads the real depth values back
-// to the CPU each frame (cheap at 320x320), and the actual visualization is
-// built as a completely normal Ocean scene object via
-// Rendering::Utilities::createPoints() - the same helper this app already
-// uses for createBox()/createText(). That makes stereo rendering, draw
-// ordering, and compositing with passthrough all "just work" the same way
-// everything else in this app already does, with no custom shader needed.
-//
-// Simplification made on purpose: the two eyes' raw depth values are
-// averaged per grid cell into one steadier reading, and the left eye's
-// FOV/pose is used as the reference direction. The ~63mm eye separation is
-// negligible against the 0.3-4m range this is tuned for, so this reads as
-// one forward depth sense rather than needing fully independent per-eye
-// point clouds.
+// See DepthDots.cpp for the full design notes (why it's built this way).
 
 #pragma once
 
@@ -44,8 +26,7 @@ struct DepthDotsState {
     // OpenXR depth provider
     XrEnvironmentDepthProviderMETA provider = XR_NULL_HANDLE;
     XrEnvironmentDepthSwapchainMETA swapchain = XR_NULL_HANDLE;
-    GLuint depthTextureArray = 0;
-    XrSpace viewSpace = XR_NULL_HANDLE; // our own XR_REFERENCE_SPACE_TYPE_VIEW, for head-lock
+    std::vector<GLuint> depthTextureImages; // every enumerated swapchain image; pick by swapchainIndex each frame
     bool started = false;
     bool available = false; // false if extension/permission/init failed - everything else stays inert
 
